@@ -27,7 +27,7 @@
     },
     {
       "component": "data/mapping_catalog.json",
-      "sha256": "2d3bd355a0314cc05c7bb6af55c067a168f79c50c56ee684e85d971cac8bdc72",
+      "sha256": "8c15bbd7743bec1ff2baba9b5a2def9382e48ab32f0200abf155cd27396f0cf6",
       "originalSha256": "6a3c2c8a164923ec461208f33919518e36e34242106a3a8826650c8fcde60067"
     },
     {
@@ -60,7 +60,7 @@
     },
     {
       "component": "recommend.py",
-      "sha256": "cf6f1ee4d3b32e7227a142f0c1e8366c0aa28704074c5014de625ffc59be1e5c",
+      "sha256": "a9652a127ce61547d79fcef39e220a34c5245eabd36aad52b12520ad906cd466",
       "originalSha256": "6251b817a28daafe0b6f8b2cab049cebb9693da88f06f251b5b98956dbb0f04e"
     },
     {
@@ -75,17 +75,17 @@
     },
     {
       "component": "workbook.py",
-      "sha256": "53ce31bea016608a2cec757286e624c1cea746925aac90ffd41700c8a62f169d",
+      "sha256": "14d6248656eda711147637f5db2fbab0a097f261a8f4798a982587a363c30b7b",
       "originalSha256": "eb931b23333994a56e94d3c8975c7663db258b9b8032b0ff171b9e456e1b3942"
     },
     {
       "component": "workbook_fixtures.py",
-      "sha256": "d4352105474b531763a2f9895ca53dd1d230b11e3ade975152c10e067753eac1",
+      "sha256": "a7bf38a72502fa4fb31f204f678f84c509d08b7f77742214481b4b358c0e8f83",
       "originalSha256": "778d3c1d0a265838e6127b73ffcdc44dffd65ace843591720d64634618e77ffb"
     },
     {
       "component": "workbook_mock.py",
-      "sha256": "57931ddbbde920b8580be8ff2f344132bf79643b0ef5573cf016bdbad47d3869",
+      "sha256": "198b8225a58a04467691e6f413cfcf672937e94c578d9d3a9b1ba6576b7c90ce",
       "originalSha256": "0a34d1fc20a97160f6a40268acf91c2a2ccc5cdc284029bd035f05a48cf0ca48"
     },
     {
@@ -103,6 +103,7 @@
     "Hash-reviewed Sentinel workspace functions preserved in workbooks with distinct source tables and runtime gates",
     "_GetWatchlist recognized as built-in; Watchlist lineage recorded separately from telemetry prerequisites",
     "Authored schema permits exact workspace-function prerequisites and per-query platform reference inputs",
-    "Externaldata is a source operator; union branch discovery remains explicitly heuristic and nonexhaustive"
+    "Externaldata is a source operator; union branch discovery remains explicitly heuristic and nonexhaustive",
+    "Registered native AH identity mappings for ExposureGraphNodes/Edges, EntraIdSignInEvents, and DeviceTvmSoftwareEvidenceBeta; normalized graph-match operator in opaque_functions"
   ]
 }

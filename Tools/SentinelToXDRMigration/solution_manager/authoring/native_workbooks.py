@@ -63,15 +63,15 @@ def identities(root, relative):
     return content, content
 
 
-def _query(surface, *, allowed_tables=(), allowed_functions=(), allow_sentinel=False,
-           include_lineage=False):
-    raw = surface["node"]["query"]
-    if allow_sentinel and workbook.is_preserved_provider_surface(surface):
+def _query(surface, *, allowed_tables=(), allowed_functions=(), include_lineage=False):
+    raw = workbook.surface_query_value(surface)
+    if workbook.is_preserved_provider_surface(surface):
         if include_lineage:
             return {"tables": [], "builtinAsimParsers": [], "workspaceFunctions": []}
         return []
     if not isinstance(raw, str) or surface["queryType"] != workbook.AH:
         raise ValueError("Every native query must be a string using advancedHunting.")
+    raw = workbook._raw_query(raw, workbook.AH)
     code = workbook._stripped_code(raw)
     for match in re.finditer(r"\b(?:workspace|app|resource|cluster|database|table|totable|externaldata)\s*[\[(]", code, re.I):
         if not workbook._is_union_withsource_output_binding(code, match.start()):
@@ -114,10 +114,13 @@ def _query(surface, *, allowed_tables=(), allowed_functions=(), allow_sentinel=F
 
 
 def _plan_document(document, source, *, connector_tables=(), connectors=()):
+    from solution_manager.migration._workbook_core import workspace_scope
+    workspace_scope.validate(document)
     queries, all_tables = [], set()
     connector_set = {t for t in (connector_tables or ()) if isinstance(t, str) and t.strip()}
     for surface in workbook.query_surfaces(document):
-        if not isinstance(surface["node"]["query"], str):
+        raw = workbook.surface_query_value(surface)
+        if not isinstance(raw, str) and not workbook.is_preserved_provider_surface(surface):
             raise ValueError("Every native query must be a string.")
         blockers = []
         try:
@@ -129,7 +132,6 @@ def _plan_document(document, source, *, connector_tables=(), connectors=()):
             tables = []
             blockers.append(str(exc))
         all_tables.update(tables)
-        raw = surface["node"]["query"]
         queries.append({
             "path": surface["path"], "querySha256": workbook.query_hash(raw),
             "tables": tables, "decision": None, "evidence": "", "blockers": blockers,

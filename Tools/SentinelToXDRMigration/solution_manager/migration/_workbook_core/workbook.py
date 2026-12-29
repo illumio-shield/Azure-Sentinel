@@ -10,10 +10,17 @@ import re
 from typing import Iterator
 
 from . import migrator, rewrite
+from ..catalog import graph_node_sources
 
 AH = "advancedHunting"
 LA = "microsoft.operationalinsights/workspaces"
 ARG_RESOURCE_TYPE = "microsoft.resourcegraph/resources"
+ARG_RESOURCE_TYPES = frozenset({
+    ARG_RESOURCE_TYPE,
+    "microsoft.resources/tenants",
+})
+PRESERVED_NON_LA_QUERY_TYPES = frozenset({3, 7, 8, 10, 12})
+PRESERVED_PROVIDER_QUERY_TYPES = frozenset({1}) | PRESERVED_NON_LA_QUERY_TYPES
 SCOPE_KEYS = {
     "crossComponentResources", "fallbackResourceIds", "resourceIds",
     "workspaceId", "workspaceResourceId", "selectedWorkspaceIds",
@@ -37,8 +44,31 @@ def walk(value, path="") -> Iterator[tuple[str, dict]]:
             yield from walk(child, f"{path}/{i}")
 
 
-def query_hash(query: str) -> str:
-    return hashlib.sha256(query.encode("utf-8")).hexdigest()
+def query_hash(query: str | dict | list | None) -> str:
+    if isinstance(query, str):
+        payload = query
+    else:
+        payload = json.dumps(query, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def surface_query_value(surface: dict | None):
+    """Return the query payload for a surface (string, dict, or structured provider payload)."""
+    if not isinstance(surface, dict):
+        return None
+    node = surface.get("node")
+    if not isinstance(node, dict):
+        return surface.get("sourceKql") if surface.get("sourceKql") is not None else surface.get("queryKql")
+    if "query" in node and node["query"] not in ("", None):
+        return node["query"]
+    for key in ("metrics", "merges", "mergeType"):
+        if key in node and node[key] not in ("", None, []):
+            return {
+                k: node[k]
+                for k in ("version", "metrics", "merges", "mergeType", "query")
+                if k in node
+            }
+    return node.get("query")
 
 
 def references(value, *, skip_scope=False) -> set[str]:
@@ -68,14 +98,40 @@ def query_surfaces(doc: dict) -> list[dict]:
         if isinstance(value, dict):
             settings = dict(inherited or {})
             settings.update({k: value[k] for k in ("queryType", "resourceType") if k in value})
-            if "query" in value and value["query"] not in ("", None):
+            qt = settings.get("queryType", 0)
+            # Provider configuration is not KQL. Its shape is validated separately.
+            provider_config = parameter and qt == "connectedWorkspaces" and value.get("query") == "{}"
+            emitted = False
+            if not provider_config and "query" in value and value["query"] not in ("", None):
                 result.append({
                     "path": path + "/query", "node": value,
-                    "queryType": settings.get("queryType", 0),
+                    "queryType": qt,
                     "resourceType": settings.get("resourceType"),
                     "parameter": parameter,
                 })
+                emitted = True
+            elif (
+                (not isinstance(qt, bool) and qt in PRESERVED_NON_LA_QUERY_TYPES)
+                or str(value.get("version", "")).startswith("MetricsItem/")
+            ):
+                for key in ("metrics", "merges", "mergeType"):
+                    if key in value and value[key] not in ("", None, []):
+                        effective_qt = (
+                            qt if (not isinstance(qt, bool) and qt in PRESERVED_NON_LA_QUERY_TYPES) else 10
+                        )
+                        result.append({
+                            "path": f"{path}/{key}", "node": value,
+                            "queryType": effective_qt,
+                            "resourceType": settings.get("resourceType"),
+                            "parameter": parameter,
+                        })
+                        emitted = True
+                        break
             for key, child in value.items():
+                if path == "" and key in ("xdrMetadata", "contentProvenance"):
+                    continue
+                if emitted and key in ("query", "metrics", "merges"):
+                    continue
                 escaped = key.replace("~", "~0").replace("/", "~1")
                 visit(child, f"{path}/{escaped}", settings,
                       parameter or key == "parameters")
@@ -92,15 +148,23 @@ def is_preserved_provider_surface(surface: dict | None) -> bool:
     if not isinstance(surface, dict):
         return False
     qt = surface.get("queryType")
+    if isinstance(qt, bool):
+        return False
     rt = (surface.get("resourceType") or "").strip().lower()
-    node = surface.get("node")
-    raw = node.get("query") if isinstance(node, dict) else (surface.get("sourceKql") or surface.get("queryKql"))
-    return (
-        qt == 1
-        and rt == ARG_RESOURCE_TYPE
-        and isinstance(raw, str)
-        and LA not in raw.lower()
-    )
+    raw = surface_query_value(surface)
+    if qt == 1:
+        return (
+            rt in ARG_RESOURCE_TYPES
+            and isinstance(raw, str)
+            and LA not in raw.lower()
+        )
+    if qt in PRESERVED_NON_LA_QUERY_TYPES:
+        if isinstance(raw, str):
+            return bool(raw.strip())
+        if isinstance(raw, dict):
+            return bool(raw)
+        return False
+    return False
 
 
 def _scope_parameters(doc, protected=()):
@@ -578,6 +642,12 @@ def opaque_functions(query: str, *, include_bare: bool = True,
         code_no_flags,
         flags=re.IGNORECASE,
     )
+    code_no_flags = re.sub(
+        r"(\|\s*)(?:graph-match|graph-shortest-paths)\b(?:\s+[A-Za-z_][\w.]*\s*=\s*[\w.*-]+)*\s*(?=\()",
+        r"\1 ",
+        code_no_flags,
+        flags=re.IGNORECASE,
+    )
     calls = set(re.findall(r"(?<![.\w])([A-Za-z_]\w*)\s*\(", code_no_flags))
     calls.update(re.findall(r"\binvoke\s+([A-Za-z_]\w*)", code_no_flags))
     calls.update(name for name, is_call in _union_operands(code) if is_call)
@@ -586,8 +656,12 @@ def opaque_functions(query: str, *, include_bare: bool = True,
     local_vars = _local_tabular_vars(code)
     result = calls - _BUILTINS - _STATEMENT_PREFIXES - local_funcs - local_vars
     result |= _parameter_source_or_call_tokens(query)
+    graph_sources, complete = graph_node_sources(query)
+    if not complete:
+        result.add("unsupported make-graph node expression")
     if include_bare:
         bare = _bare_source_identifiers(code) | (quoted_bare - _BUILTINS - _STATEMENT_PREFIXES - local_vars)
+        bare.update(graph_sources)
         known_tables = (
             set(migrator.mapping_catalog.load_mapping_catalog()["tables"])
             | {t for t in (allowed_tables or ()) if isinstance(t, str) and t}
@@ -615,6 +689,31 @@ def convert_workbook(source: dict, resolutions: dict | None = None,
     surfaces = query_surfaces(doc)
     entries, removed, retained_scope = _scope_parameters(doc)
     removed_prefixes = [path + "/" for path, p in entries if p["name"] in removed]
+    nodes_by_path = dict(walk(doc))
+
+    def _collect_protected(target_surfaces):
+        found = set()
+        for surface in target_surfaces:
+            found |= references(surface["node"])
+            ancestor = surface["path"].rsplit("/", 1)[0]
+            while True:
+                node = nodes_by_path.get(ancestor, {})
+                for key in SCOPE_KEYS | {"resourceContextFromParameter"}:
+                    if key in node:
+                        found |= references({key: node[key]})
+                if not ancestor:
+                    break
+                ancestor = ancestor.rsplit("/", 1)[0]
+        return found
+
+    preserved_protected = _collect_protected([
+        s for s in surfaces
+        if not any(s["path"].startswith(prefix) for prefix in removed_prefixes)
+        and is_preserved_provider_surface(s)
+    ])
+    if preserved_protected:
+        entries, removed, retained_scope = _scope_parameters(doc, preserved_protected)
+        removed_prefixes = [path + "/" for path, p in entries if p["name"] in removed]
     issues, reports, gates = [], [], set()
     provenance_notes: list[str] = []
 
@@ -632,10 +731,15 @@ def convert_workbook(source: dict, resolutions: dict | None = None,
         reports.append(entry)
         if is_preserved_provider_surface(surface):
             evidence = (resolutions or {}).get(path)
-            resolution_note = f"preserved non-Log-Analytics query type ({surface['resourceType']})"
+            orig_raw = surface_query_value(original)
+            resolution_note = (
+                f"preserved non-Log-Analytics query type ({qt}/{surface['resourceType']})"
+                if surface["resourceType"]
+                else f"preserved non-Log-Analytics query type ({qt})"
+            )
             if evidence is not None:
                 if (not isinstance(evidence, dict)
-                        or evidence.get("querySha256") != query_hash(original["node"]["query"])
+                        or evidence.get("querySha256") != query_hash(orig_raw)
                         or not isinstance(evidence.get("tables"), list)
                         or evidence.get("tables") != []
                         or not evidence.get("evidence")):
@@ -644,7 +748,11 @@ def convert_workbook(source: dict, resolutions: dict | None = None,
                           "Supply empty tables, evidence and matching SHA256 of the raw preserved-provider query at this path.")
                     continue
                 resolution_note = evidence["evidence"]
-            raw = node["query"]
+            if "queryType" not in node and qt in PRESERVED_PROVIDER_QUERY_TYPES:
+                node["queryType"] = qt
+            if qt == 1 and "resourceType" not in node and surface["resourceType"]:
+                node["resourceType"] = surface["resourceType"]
+            raw = surface_query_value(surface)
             entry["status"] = "converted"
             entry["preservedProvider"] = {"queryType": qt, "resourceType": surface["resourceType"]}
             entry["resolutionEvidence"] = resolution_note
@@ -715,9 +823,10 @@ def convert_workbook(source: dict, resolutions: dict | None = None,
         resolved = tables
         entry["resolutionEvidence"] = "caller-reviewed tables" if tables is not None else None
         if resolved is None and evidence is None and not preserve_sentinel_tables:
-            bare_sources = _bare_source_identifiers(code)
+            graph_sources, complete = graph_node_sources(raw)
+            bare_sources = _bare_source_identifiers(code) | graph_sources
             alert_tables = {"SecurityAlert", "SecurityIncident", "AlertInfo", "AlertEvidence"}
-            if bare_sources and bare_sources <= alert_tables and not opaque:
+            if complete and bare_sources and bare_sources <= alert_tables and not opaque:
                 resolved = sorted(bare_sources)
                 entry["resolutionEvidence"] = "deterministic SecurityAlert/SecurityIncident to AlertInfo/AlertEvidence migration"
         if evidence is not None:
@@ -789,20 +898,8 @@ def convert_workbook(source: dict, resolutions: dict | None = None,
                or (id(s["node"]) not in (converted_nodes | preserved_nodes)
                    and r["status"] != "removed-scope-helper")]
     if blocked:
-        protected = set()
-        nodes = dict(walk(doc))
-        for surface in blocked:
-            protected |= references(surface["node"])
-            ancestor = surface["path"].rsplit("/", 1)[0]
-            while True:
-                node = nodes.get(ancestor, {})
-                for key in SCOPE_KEYS | {"resourceContextFromParameter"}:
-                    if key in node:
-                        protected |= references({key: node[key]})
-                if not ancestor:
-                    break
-                ancestor = ancestor.rsplit("/", 1)[0]
-        entries, removed, retained_scope = _scope_parameters(doc, protected)
+        blocked_protected = _collect_protected(blocked)
+        entries, removed, retained_scope = _scope_parameters(doc, blocked_protected | preserved_protected)
         removed_prefixes = [path + "/" for path, p in entries if p["name"] in removed]
         for surface, entry in zip(surfaces, reports):
             if entry["status"] == "removed-scope-helper" and not any(
@@ -886,6 +983,34 @@ def convert_workbook(source: dict, resolutions: dict | None = None,
                 clean(child, f"{path}/{index}")
 
     clean(doc)
+    requested = set()
+    for pointer, resolution in (resolutions or {}).items():
+        if isinstance(resolution, dict) and "workspaceScope" in resolution:
+            if not isinstance(resolution["workspaceScope"], bool):
+                raise ValueError("workspaceScope must be a boolean.")
+            if resolution["workspaceScope"]:
+                requested.add(pointer)
+    if requested:
+        from . import workspace_scope
+
+        workspace_scope.require_available(source)
+        for original, surface, entry in zip(originals, surfaces, reports):
+            if surface["path"] not in requested:
+                continue
+            node = surface["node"]
+            original_query = surface_query_value(original)
+            if (id(node) not in converted_nodes or entry["status"] != "converted"
+                    or entry["conversion"]["resolvedTables"] != ["AzureActivity"]
+                    or original_query.lstrip().startswith("{")
+                    or "selectedWorkspaceIds" in original["node"]):
+                raise ValueError("workspaceScope requires a reviewed, unscoped AzureActivity panel.")
+            node["query"] = workspace_scope.checked_wrap(node["query"], {})
+            requested.remove(surface["path"])
+        if requested:
+            raise ValueError("Unknown workspaceScope query pointer.")
+        doc["items"].insert(0, workspace_scope.selector())
+        workspace_scope.validate(doc)
+        gates.add("connected-workspace-selection-and-blank-state")
     output_paths = {id(s["node"]): s["path"] for s in query_surfaces(doc)}
     for surface, entry in zip(surfaces, reports):
         entry["outputPath"] = output_paths.get(id(surface["node"]))

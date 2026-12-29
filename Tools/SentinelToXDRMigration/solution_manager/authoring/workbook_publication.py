@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 from solution_manager.migration._workbook_core import workbook
+from solution_manager.migration._workbook_core import workspace_scope
 from solution_manager.migration._workbook_core import mapping_catalog
 from solution_manager.authoring.dependencies import TABLE_WORKLOADS, dependency_validation_errors
 from solution_manager.authoring.native_workbooks import _query
@@ -45,6 +46,7 @@ def validate_public_document(solution, document):
     errors = dependency_validation_errors(document)
     provenance = document["contentProvenance"]
     try:
+        workspace_scope.validate(document)
         records = validate_functions(root, provenance["requiredWorkspaceFunctions"])
         aliases = {record["functionAlias"] for record in records}
         declared = {table for row in provenance["requiredWorkloads"] for table in row["dataTypes"]}
@@ -89,7 +91,6 @@ def validate_public_document(solution, document):
                 surface,
                 allowed_tables=declared if not native else (sentinel & connectors & solution_connector_tables),
                 allowed_functions=aliases,
-                allow_sentinel=not native,
                 include_lineage=True,
             )
             tables = set(lineage["tables"])
@@ -265,8 +266,7 @@ def plan_publication(solution, content, *, _raw=None):
         for surface in workbook.query_surfaces(document):
             aliases = {row["functionAlias"] for row in dependencies["requiredWorkspaceFunctions"]}
             declared = {table for row in dependencies["requiredWorkloads"] for table in row["dataTypes"]}
-            tables.update(_query(surface, allowed_tables=declared, allowed_functions=aliases,
-                                 allow_sentinel=provenance.get("origin") != "native-xdr"))
+            tables.update(_query(surface, allowed_tables=declared, allowed_functions=aliases))
     declared = {table for row in dependencies["requiredWorkloads"] for table in row["dataTypes"]}
     for table in sorted(tables - declared):
         workload = TABLE_WORKLOADS.get(table)
